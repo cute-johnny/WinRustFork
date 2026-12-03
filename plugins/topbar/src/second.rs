@@ -1,7 +1,7 @@
 //! topbar: a bar on every other monitor (#124), like Windows 11's: Start, the same pins and windows, the clock. The tray and
 //! the system group stay on the primary one.
-//! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips,
-//! previews or app menus; a button with several windows steps through them.
+//! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips
+//! or app menus; hovering an app shows its window previews on this monitor; a button with several windows steps through them.
 use super::*;
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
 
@@ -164,6 +164,22 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
     if d < 0 || d % step >= bw || d / step >= n { NONE } else { d / step }
 }
 
+/// Button `i`'s centre in screen coordinates (where its previews are centred).
+unsafe fn btn_cx(w: HWND, i: i32) -> i32 {
+    let mut r: RECT = zeroed();
+    GetClientRect(w, &mut r);
+    let (x0, bw, _) = geometry(r.right);
+    let mut pt = POINT { x: x0 + i * (bw + sc(4)) + bw / 2, y: 0 };
+    ClientToScreen(w, &mut pt);
+    pt.x
+}
+
+/// The button under the pointer on bar `w` (NONE when the pointer is elsewhere).
+pub(crate) fn hot_on(w: HWND) -> i32 {
+    let (h, i) = HOT.get();
+    if h == w { i } else { NONE }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
@@ -281,6 +297,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             TrackMouseEvent(&mut tme);
             let now = (hwnd, hit(hwnd, x));
             if HOT.replace(now) != now {
+                // an app button with windows shows their previews on this monitor, at once, like the main bar's
+                if !(now.1 > 0 && !fly::any_open() && thumbs::show_preview_on(hwnd, now.1, btn_cx(hwnd, now.1))) && (now.1 != NONE || !thumbs::pointer_toward_preview()) {
+                    thumbs::hide_preview();
+                }
                 InvalidateRect(hwnd, null(), 0);
             }
         }
@@ -289,6 +309,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            thumbs::hide_preview();
             press_button(hwnd, hit(hwnd, x), msg);
             InvalidateRect(hwnd, null(), 0);
         }

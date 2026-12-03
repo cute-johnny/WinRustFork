@@ -479,16 +479,27 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     toggle_shown(&key);
                     InvalidateRect(hwnd, null(), 0);
                 } else {
-                    ShowWindow(hwnd, SW_HIDE);
-                    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+                    // the flyout stays up until the app takes the foreground for its menu or window (WM_ACTIVATE below
+                    // hides it then). Hiding it first handed the activation to some other window just as the app's menu
+                    // opened, and the menu closed at once.
                     tray_click(t, msg == WM_LBUTTONDOWN);
+                    SetTimer(hwnd, 2, 500, None); // an app that shows nothing: close anyway
                 }
             }
             0
         }
         WM_ACTIVATE if wp & 0xffff == 0 => {
+            KillTimer(hwnd, 2);
             ShowWindow(hwnd, SW_HIDE);
             InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+            0
+        }
+        WM_TIMER if wp == 2 => {
+            KillTimer(hwnd, 2);
+            if IsWindowVisible(hwnd) != 0 && GetForegroundWindow() == hwnd {
+                ShowWindow(hwnd, SW_HIDE);
+                InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
+            }
             0
         }
         WM_TIMER => {
@@ -2061,7 +2072,9 @@ unsafe fn bar_anim(hwnd: HWND) {
 
 unsafe fn bar_step(hwnd: HWND) {
     // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    // an open Start or flyout keeps it (Win over a fullscreen game)
+    let away = FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed));
+    let target = if away && !fly::any_open() { 0.0 } else { 1.0 };
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
@@ -2092,6 +2105,13 @@ unsafe fn fullscreen_now(bar: HWND) -> bool {
 unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     let fg = GetForegroundWindow();
     if fg.is_null() || fg == bar || IsWindowVisible(fg) == 0 {
+        return None;
+    }
+    // our own Start / flyouts in front are never fullscreen, not even over a Direct3D game that still holds the screen
+    // (the check below would say so and close Start again)
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, &mut pid);
+    if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() {
         return None;
     }
     let mut mi: MONITORINFO = zeroed();
@@ -2200,6 +2220,11 @@ unsafe fn fs_update(hwnd: HWND) {
             hide_tip(hwnd);
             thumbs::hide_preview();
         }
+        bar_anim(hwnd);
+    }
+    // Start closed over a fullscreen game (the foreground went back to it): the bar it brought leaves again
+    let away = FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed));
+    if away && !fly::any_open() && BAR_P.get() > 0.0 {
         bar_anim(hwnd);
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
@@ -3699,7 +3724,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
-        WIN_START => fly::toggle(fly::Kind::Start),
+        WIN_START => {
+            fly::toggle(fly::Kind::Start);
+            if fly::any_open() && FULLSCREEN.load(Relaxed) {
+                // Win over a fullscreen game or video: the user is leaving it, so the bar comes with Start right away
+                // (no 1.5 s settling wait, no slide)
+                FS_LEFT.set(now_ms());
+                fs_update(hwnd);
+                BAR_P.set(1.0);
+                bar_anim(hwnd);
+            }
+        }
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
@@ -3771,10 +3806,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
                 // an app button with windows shows their previews at once; other tips wait a moment as before
-                if h != NONE {
-                    if !fly::any_open() && thumbs::show_preview(h, tip_cx(&bar_layout(hwnd), h)) {
-                        KillTimer(hwnd, 2);
-                    } else {
+                if h != NONE && !fly::any_open() && thumbs::show_preview(h, tip_cx(&bar_layout(hwnd), h)) {
+                    KillTimer(hwnd, 2);
+                } else {
+                    // on another element its previews go at once; on the bar's empty edge toward them they stay
+                    if h != NONE || !thumbs::pointer_toward_preview() {
+                        thumbs::hide_preview();
+                    }
+                    if h != NONE {
                         SetTimer(hwnd, 2, 450, None);
                     }
                 }
