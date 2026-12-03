@@ -3013,6 +3013,7 @@ mod search_tests {
 
     #[test]
     fn typed_file_setting() {
+        use super::{TypedFile, typed_file_parse};
         assert_eq!(typed_file_parse(""), TypedFile::Open); // no file yet: open with the default app
         assert_eq!(typed_file_parse("show\r\n"), TypedFile::Show);
         assert_eq!(typed_file_parse("openwith"), TypedFile::OpenWith);
