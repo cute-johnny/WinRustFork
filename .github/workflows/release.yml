@@ -1,0 +1,61 @@
+# Publishes a signed release when a v* tag is pushed (the same assets as scripts\release.ps1: WinRust.exe,
+# manifest.txt, manifest.sig). The private key comes from the WINRUST_SIGNING_KEY secret (the hex seed that
+# tools/winrust-sign keeps in %USERPROFILE%\.winrust\update-signing.key). Cargo.toml's version must match the tag.
+# A tag whose release already exists (made locally by release.ps1) is left alone.
+name: release
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag
+        id: check
+        shell: pwsh
+        run: |
+          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]*)"').Groups[1].Value
+          if ("v$v" -ne $env:TAG) { throw "Cargo.toml says v$v, the tag is $env:TAG" }
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          "exists=$([int]($LASTEXITCODE -eq 0))" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.exists == '0'
+        with:
+          workspaces: |
+            .
+            plugins/rust-search
+      - name: Build all (plugins, payload, installer, winrust-sign)
+        if: steps.check.outputs.exists == '0'
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+      - name: Sign and publish
+        if: steps.check.outputs.exists == '0'
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.WINRUST_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:SIGNING_KEY) { throw 'the WINRUST_SIGNING_KEY secret is not set' }
+          $dir = Join-Path $env:RUNNER_TEMP 'release'
+          New-Item -ItemType Directory $dir | Out-Null
+          $exe = Join-Path $dir 'WinRust.exe'
+          Copy-Item target\release\plugin-launcher.exe $exe
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $manifest = Join-Path $dir 'manifest.txt'
+          [IO.File]::WriteAllText($manifest, "winrust-manifest 1`nversion $env:TAG`n$sha WinRust.exe`n", (New-Object Text.UTF8Encoding $false))
+          $env:WINRUST_SIGNING_KEY = Join-Path $env:RUNNER_TEMP 'update-signing.key'
+          [IO.File]::WriteAllText($env:WINRUST_SIGNING_KEY, $env:SIGNING_KEY.Trim())
+          try {
+            & target\release\winrust-sign.exe sign $manifest (Join-Path $dir 'manifest.sig')
+            if ($LASTEXITCODE) { throw 'signing failed' }
+          } finally { Remove-Item $env:WINRUST_SIGNING_KEY -Force }
+          gh release create $env:TAG (Get-ChildItem $dir).FullName --repo $env:GITHUB_REPOSITORY --title "WinRust $env:TAG" --generate-notes
+          if ($LASTEXITCODE) { throw 'gh release create failed' }
