@@ -3770,8 +3770,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             TrackMouseEvent(&mut tme);
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
+                // an app button with windows shows their previews at once; other tips wait a moment as before
                 if h != NONE {
-                    SetTimer(hwnd, 2, 450, None);
+                    if !fly::any_open() && thumbs::show_preview(h, tip_cx(&bar_layout(hwnd), h)) {
+                        KillTimer(hwnd, 2);
+                    } else {
+                        SetTimer(hwnd, 2, 450, None);
+                    }
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
