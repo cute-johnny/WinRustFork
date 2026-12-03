@@ -29,6 +29,7 @@ mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
+mod settings; // the Settings tab: a painted page in place of the list
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
@@ -454,6 +455,33 @@ fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     }
 }
 
+/// What Enter does with a file's path typed or pasted into the address bar (Settings > Typed file path).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TypedFile { Open, Show, OpenWith }
+
+fn typed_file_file() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\typed-file.txt") }
+
+fn typed_file_parse(s: &str) -> TypedFile {
+    match s.trim() { "show" => TypedFile::Show, "openwith" => TypedFile::OpenWith, _ => TypedFile::Open }
+}
+
+fn typed_file_action() -> TypedFile { typed_file_parse(&fs::read_to_string(typed_file_file()).unwrap_or_default()) }
+
+fn set_typed_file_action(a: TypedFile) {
+    let f = typed_file_file();
+    if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
+    let _ = fs::write(f, match a { TypedFile::Open => "open", TypedFile::Show => "show", TypedFile::OpenWith => "openwith" });
+}
+
+/// Windows' "Open with" chooser for `p` (pulled on screen like the shell's other dialogs).
+fn open_with(_h: HWND, p: &Path) {
+    let before = sh::top_windows();
+    use std::os::windows::process::CommandExt;
+    // OpenAs_RunDLL takes the rest of the command line as the path, unquoted (quotes would become part of the name)
+    let _ = std::process::Command::new("rundll32.exe").raw_arg(format!("shell32.dll,OpenAs_RunDLL {}", p.display())).spawn();
+    sh::keep_on_screen(before);
+}
+
 /// Enter / double click on a row.
 unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     // a file inside a zip: a real copy in the temp folder first
@@ -662,6 +690,7 @@ fn set_icons_hidden(hide: bool) {
 /// Right click on empty space: the folder's own menu.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn bg_menu(h: HWND) {
+    if settings::is_settings(&cur_dir()) { return; } // no folder here: New, Paste, Sort would have nothing to act on
     let m = CreatePopupMenu();
     menu::item(m, 1, "\u{E8F4}", t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹"), false);
     menu::item(m, 2, "\u{E8A5}", t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件"), false);
@@ -693,6 +722,8 @@ unsafe fn bg_menu(h: HWND) {
         menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目"), SHOW_HIDDEN.load(Relaxed));
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组"), group_on());
         menu::item(m, 32, "\u{E737}", t!("Все папки в одном окне", "All folders in one window", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口"), single_marker().exists());
+        menu::sep(m);
+        menu::item(m, 34, "\u{E713}", settings::title(), false);
     } else {
         menu::item(m, 8, "\u{E8D2}", t!("Упорядочить значки по имени", "Sort icons by name", ja: "名前順にアイコンを並べ替え", pt: "Classificar ícones por nome", zh: "按名称排列图标"), false);
         menu::item(m, 9, "\u{E787}", t!("Упорядочить значки по дате", "Sort icons by date", ja: "日付順にアイコンを並べ替え", pt: "Classificar ícones por data", zh: "按日期排列图标"), false);
@@ -728,6 +759,7 @@ unsafe fn bg_menu(h: HWND) {
         19 => open_code(&dir),
         32 => flip_marker(&single_marker()),
         33 => flip_marker(&date_dirs_marker()),
+        34 => return open_settings(h),
         40..=43 => { // keep saved icon positions, mapped to the new grid
             let size = [75, 85, 100, 125][id as usize - 40];
             let k = desktop_scale_file();
@@ -896,13 +928,20 @@ fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(usize) -> Op
     (0..len).map(|k| (start.min(len) + k) % len).find(|&i| name_at(i).is_some_and(|n| n.to_lowercase().starts_with(&typed)))
 }
 
+/// What the title and the address box show for `dir`: its path, or "Settings" for the Settings tab.
+fn shown_path(dir: &Path) -> String {
+    if settings::is_settings(dir) { settings::title().into() } else { dir.to_string_lossy().into_owned() }
+}
+
 fn label(dir: &PathBuf) -> String {
+    if settings::is_settings(dir) { return settings::title().into(); }
     dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+    if settings::is_settings(dir) { return Some(vec![]); } // the page, no rows
     if sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -938,7 +977,8 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
 /// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
 fn load(h: HWND, dir: PathBuf) {
     let Some(rows) = rows_of(&dir) else { return };
-    if !desk() { unsafe { SetWindowTextW(h, w(&dir.to_string_lossy()).as_ptr()) }; }
+    unsafe { settings::show(settings::is_settings(&dir)) }; // the Settings tab shows its page instead of the list
+    if !desk() { unsafe { SetWindowTextW(h, w(&shown_path(&dir)).as_ptr()) }; }
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
@@ -946,8 +986,8 @@ fn load(h: HWND, dir: PathBuf) {
         if !NAV.load(Relaxed) { st.hist.visit(dir.clone()); }
         (st.list, st.tab, st.edit, st.active, st.rows.len())
     });
-    unsafe { SetWindowTextW(edit, w(&dir.to_string_lossy()).as_ptr()) };
-    shellwin::navigated(&dir);
+    unsafe { SetWindowTextW(edit, w(&shown_path(&dir)).as_ptr()) };
+    if !settings::is_settings(&dir) { shellwin::navigated(&dir); } // not a folder other apps could ask for
     ui::set_search(None); // a folder again: the pill shows its path
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
@@ -980,6 +1020,7 @@ fn ask(d: char, q: &str) -> Option<String> {
 /// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
 /// Never call with ST borrowed.
 fn search(h: HWND, q: &str) {
+    unsafe { settings::show(false) }; // hits show in the list
     let mut rows = vec![];
     let mut more = String::new();
     let mut indexed = false; // some drive had a rust-search service
@@ -1115,6 +1156,16 @@ fn tab_new() {
 fn tab_open(dir: PathBuf) {
     let tab = ST.with_borrow_mut(|st| { st.tabs.push(dir); st.tab });
     tab_text(tab, 0, "", true); // insert: the bar repaints with the new tab, the listing stays
+}
+
+/// The Settings tab: switches to it, or opens it next to the others.
+fn open_settings(h: HWND) {
+    let at = ST.with_borrow(|st| st.tabs.iter().position(|t| settings::is_settings(t)));
+    let i = at.unwrap_or_else(|| {
+        tab_open(PathBuf::from(settings::SETTINGS));
+        ST.with_borrow(|st| st.tabs.len() - 1)
+    });
+    tab_select(h, i);
 }
 
 fn tab_select(h: HWND, i: usize) {
@@ -2187,6 +2238,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
                     tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                     ui::nav_init(CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));
+                    settings::init(CreateWindowExW(0, w("RxSettings").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));
                     edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, tab, 0 as _, inst, ptr::null());
                     put(edit, WM_SETFONT, ui::font(14, 400, ui::ui_face()) as usize, 1);
                     EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
@@ -2612,8 +2664,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if let Some(q) = text.trim().strip_prefix('?') {
                         if !q.trim().is_empty() { search(h, q.trim()); SetFocus(list); return 0; } // keep the query in the bar
                     } else if p.is_dir() || zipx::split_zip(&p).is_some() { load(h, p); } // also a path inside a .zip
+                    else if p.is_file() {
+                        // a file's path: what the "Typed file path" setting says
+                        match typed_file_action() {
+                            TypedFile::Open => activate(h, p, false),
+                            TypedFile::Show => shell_select(h as isize, p), // its folder, the file selected
+                            TypedFile::OpenWith => open_with(h, &p),
+                        }
+                    }
                 }
-                SetWindowTextW(edit, w(&cur_dir().to_string_lossy()).as_ptr()); // also undoes a bad path / Esc
+                SetWindowTextW(edit, w(&shown_path(&cur_dir())).as_ptr()); // also undoes a bad path / Esc
                 SetFocus(list);
                 0
             }
@@ -2699,6 +2759,7 @@ fn main() {
         let bg = if desktop { windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _ } else { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(ui::pal().bg) };
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::proc), hInstance: inst, lpszClassName: w("RxChrome").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::nav_proc), hInstance: inst, lpszClassName: w("RxNav").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(settings::proc), hInstance: inst, lpszClassName: w("RxSettings").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: bg, ..std::mem::zeroed() });
         if desktop {
             DESKTOP.store(true, Relaxed);
@@ -2948,6 +3009,14 @@ mod search_tests {
         assert_eq!(names, ["REPORT-2.pdf", "Report.txt"]); // any case, any depth, absolute paths
         assert!(!cut && !flipped);
         assert!(was_flipped && wrong.len() == 2);
+    }
+
+    #[test]
+    fn typed_file_setting() {
+        assert_eq!(typed_file_parse(""), TypedFile::Open); // no file yet: open with the default app
+        assert_eq!(typed_file_parse("show\r\n"), TypedFile::Show);
+        assert_eq!(typed_file_parse("openwith"), TypedFile::OpenWith);
+        assert_eq!(typed_file_parse("junk"), TypedFile::Open);
     }
 
     #[test]

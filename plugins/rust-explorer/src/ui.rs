@@ -50,6 +50,7 @@ fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().p
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
+    if crate::settings::is_settings(dir) { return vec![(crate::settings::title().into(), dir.to_path_buf())]; }
     let mut acc = PathBuf::new();
     dir.components().filter_map(|c| {
         acc.push(c.as_os_str());
@@ -924,6 +925,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     MoveWindow(chrome, 0, 0, cw, top, 1);
     MoveWindow(nav, 0, top, nw, h, 1);
     MoveWindow(list, nw, top, (cw - nw - sc(gutter())).max(0), h, 1);
+    crate::settings::place(nw, top, (cw - nw - sc(gutter())).max(0), h); // the Settings page sits where the list is
     fit_columns(list);
 }
 
