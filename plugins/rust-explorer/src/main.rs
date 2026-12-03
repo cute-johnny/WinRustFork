@@ -2291,6 +2291,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
+            // the empty strip right of the list: its left edge resizes it, a right click opens the folder menu
+            WM_SETCURSOR if !desk() && wp as HWND == h && {
+                let mut pt: POINT = std::mem::zeroed();
+                GetCursorPos(&mut pt);
+                ScreenToClient(h, &mut pt);
+                ui::on_gutter_edge(h, pt.x, pt.y)
+            } => { SetCursor(LoadCursorW(0 as _, IDC_SIZEWE)); 1 }
+            WM_LBUTTONDOWN if !desk() && ui::on_gutter_edge(h, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32) => { SetCapture(h); 0 }
+            WM_MOUSEMOVE if !desk() && GetCapture() == h => { ui::set_gutter_at(h, (lp & 0xFFFF) as i16 as i32, false); 0 }
+            WM_LBUTTONUP if !desk() && GetCapture() == h => {
+                ui::set_gutter_at(h, (lp & 0xFFFF) as i16 as i32, true);
+                ReleaseCapture();
+                0
+            }
+            WM_CONTEXTMENU if !desk() && wp as HWND == h && lp != -1 && {
+                let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: (lp >> 16) as i16 as i32 };
+                ScreenToClient(h, &mut pt);
+                let g = ui::gutter_rect(h);
+                pt.x >= g.left && pt.x < g.right && pt.y >= g.top && pt.y < g.bottom
+            } => { bg_menu(h); 0 }
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
@@ -2666,7 +2686,7 @@ fn main() {
     sh::init();
     unsafe {
         SetProcessDPIAware(); // sharp text at any scaling; every size below goes through ui::sc
-        ui::init_scale();
+        ui::init_scale(if env::args().nth(1).as_deref() == Some("--desktop") { 1.0 } else { 0.85 });
         ui::gdiplus_start();
         ui::dark_mode();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });

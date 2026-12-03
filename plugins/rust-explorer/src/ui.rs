@@ -70,10 +70,11 @@ thread_local! {
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
 }
 
-pub fn init_scale() {
+/// `factor` on top of the Windows scale: folder windows are drawn at 85% of it, the desktop at 100% (it has its own icon sizes).
+pub fn init_scale(factor: f32) {
     unsafe {
         let dc = GetDC(ptr::null_mut());
-        SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
+        SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0 * factor);
         ReleaseDC(ptr::null_mut(), dc);
     }
 }
@@ -635,6 +636,9 @@ pub unsafe fn paint_status(h: HWND) {
     GetClientRect(h, &mut cr);
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
     let bg = CreateSolidBrush(pal().bg);
+    let g = gutter_rect(h);
+    FillRect(dc, &g, bg); // the empty strip right of the list, with a hairline at its draggable edge
+    fill(dc, rc(g.left, g.top, g.left + 1, g.bottom), pal().line, 0);
     FillRect(dc, &strip, bg);
     DeleteObject(bg);
     winrust_common::style::backdrop(dc, strip, sc(100) as f32 / 100.0);
@@ -910,7 +914,7 @@ pub fn nav_dirty() {
     if !h.is_null() { unsafe { InvalidateRect(h, ptr::null(), 0) }; }
 }
 
-/// Chrome on top, the pane on the left (hidden when the window is narrow), the list takes the rest.
+/// Chrome on top, the pane on the left (hidden when the window is narrow), the empty strip on the right, the list the rest.
 pub unsafe fn layout_children(cw: i32, ch: i32) {
     let (chrome, list) = ST.with(|c| c.try_borrow().map_or((ptr::null_mut(), ptr::null_mut()), |s| (s.tab, s.list)));
     let nav = NAVWND.get() as HWND;
@@ -919,8 +923,57 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let h = (ch - top - status).max(0);
     MoveWindow(chrome, 0, 0, cw, top, 1);
     MoveWindow(nav, 0, top, nw, h, 1);
-    MoveWindow(list, nw, top, cw - nw, h, 1);
+    MoveWindow(list, nw, top, (cw - nw - sc(gutter())).max(0), h, 1);
     fit_columns(list);
+}
+
+// ---------- the empty strip right of the list ----------
+// A long folder has no empty row to right-click; the strip always is one (the folder menu). Its left edge drags to resize.
+
+const GUTTER_MIN: i32 = 16;
+const GUTTER_MAX: i32 = 400;
+thread_local! {
+    static GUTTER: Cell<i32> = const { Cell::new(-1) }; // logical px; -1 = not read yet
+}
+
+fn gutter_file() -> PathBuf { PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\gutter.txt") }
+
+/// The strip's width in logical px (scale it with `sc`).
+pub fn gutter() -> i32 {
+    if GUTTER.get() < 0 {
+        let v = std::fs::read_to_string(gutter_file()).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(48);
+        GUTTER.set(i32::clamp(v, GUTTER_MIN, GUTTER_MAX));
+    }
+    GUTTER.get()
+}
+
+/// Sets the width from the strip's left edge at client x `x` (while dragging); `save` writes it for the next windows.
+pub unsafe fn set_gutter_at(h: HWND, x: i32, save: bool) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    let v = (((cr.right - x) as f32 / sc(100) as f32 * 100.0).round() as i32).clamp(GUTTER_MIN, GUTTER_MAX);
+    if GUTTER.replace(v) != v {
+        layout_children(cr.right, cr.bottom);
+        InvalidateRect(h, ptr::null(), 1);
+    }
+    if save {
+        let f = gutter_file();
+        if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+/// The strip in `h`'s client coordinates.
+pub unsafe fn gutter_rect(h: HWND) -> RECT {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    rc(cr.right - sc(gutter()), sc(CHROME_H), cr.right, cr.bottom - sc(STATUS_H))
+}
+
+/// Client point (x, y) on the strip's left edge, where dragging resizes it.
+pub unsafe fn on_gutter_edge(h: HWND, x: i32, y: i32) -> bool {
+    let g = gutter_rect(h);
+    y >= g.top && y < g.bottom && (x - g.left).abs() <= sc(4)
 }
 
 /// The pane's scroll offset after moving by `by` px: never past the first or the last item.
