@@ -58,100 +58,8 @@ pub(crate) unsafe fn run_box() {
     PostMessageW(h, WM_HOTKEY, 2, 0); // id 2: Run mode (1 is its Alt+Space)
 }
 
-// ---------- TEMPORARY diagnostic for the Win key staying down after Win+V ----------
-// %LOCALAPPDATA%\WinRust\winkey-debug.log: Win key events and the keys pressed while Windows or the hook thinks Win is
-// down (virtual-key codes only), with what the hook did. Written on its own thread: the hook never waits for the disk.
-static KLOG: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
-
-pub(crate) fn klog(line: String) {
-    let tx = KLOG.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        thread::spawn(move || {
-            let dir = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("WinRust");
-            let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join("winkey-debug.log");
-            for line in rx {
-                if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
-                    let _ = std::fs::rename(&path, dir.join("winkey-debug.old.log"));
-                }
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{line}");
-                }
-            }
-        });
-        tx
-    });
-    let _ = tx.send(line);
-}
-
-static LAST_WIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // GetTickCount64 of the last Win key event
-
-/// A window for the log: handle, class and the exe of its process (cached per process id).
-pub(crate) unsafe fn describe(h: HWND) -> String {
-    use std::collections::HashMap;
-    static EXES: std::sync::Mutex<Option<HashMap<u32, String>>> = std::sync::Mutex::new(None);
-    if h.is_null() {
-        return "none".into();
-    }
-    let mut cls = [0u16; 64];
-    let n = GetClassNameW(h, cls.as_mut_ptr(), 64).max(0) as usize;
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(h, &mut pid);
-    let exe = EXES.lock().unwrap().get_or_insert_with(HashMap::new).entry(pid).or_insert_with(|| {
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if p.is_null() {
-            return format!("pid {pid}");
-        }
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len) != 0;
-        windows_sys::Win32::Foundation::CloseHandle(p);
-        if ok { String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().unwrap_or("").to_string() } else { format!("pid {pid}") }
-    }).clone();
-    format!("{h:?} {} {exe}", String::from_utf16_lossy(&cls[..n]))
-}
-
-/// Windows' own view of both Win keys right now: "L", "R", "LR" or "-".
-pub(crate) unsafe fn win_async() -> &'static str {
-    match (GetAsyncKeyState(VK_LWIN as i32) < 0, GetAsyncKeyState(VK_RWIN as i32) < 0) {
-        (true, true) => "LR",
-        (true, false) => "L",
-        (false, true) => "R",
-        _ => "-",
-    }
-}
-
 /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
 pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if n < 0 {
-        return kb_hook_inner(n, w, l);
-    }
-    let k = &*(l as *const KBDLLHOOKSTRUCT);
-    let (seen0, alone0, sys0) = (WIN_DOWN.load(Relaxed), WIN_ALONE.load(Relaxed), win_async());
-    let t0 = GetTickCount64();
-    let r = kb_hook_inner(n, w, l);
-    let is_win = matches!(k.vkCode as u16, VK_LWIN | VK_RWIN);
-    if is_win {
-        LAST_WIN.store(t0, Relaxed);
-    }
-    // every event for 20 s after any Win key use (key codes only): who injects what, and where the keys go
-    let recent = t0.saturating_sub(LAST_WIN.load(Relaxed)) < 20_000;
-    if is_win || k.vkCode == 0xE8 || seen0 != 0 || sys0 != "-" || recent {
-        let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
-        let fg = GetForegroundWindow();
-        klog(format!(
-            "{} vk={:02X} {} inj={} extra={:X} | seen {}->{} alone {}->{} sys {}->{} | {} ({} ms) | fg {}",
-            k.time, k.vkCode, if down { "down" } else { "up  " }, k.flags & LLKHF_INJECTED != 0, k.dwExtraInfo,
-            seen0, WIN_DOWN.load(Relaxed), alone0 as u8, WIN_ALONE.load(Relaxed) as u8, sys0, win_async(),
-            if r == 1 { "SWALLOWED" } else { "passed" }, GetTickCount64().saturating_sub(t0), describe(fg),
-        ));
-    }
-    r
-}
-
-unsafe fn kb_hook_inner(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n >= 0 {
         let k = &*(l as *const KBDLLHOOKSTRUCT);
         let down0 = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
@@ -181,8 +89,7 @@ unsafe fn kb_hook_inner(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let stuck = stuck_win(WIN_DOWN.load(Relaxed), sys);
             for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
                 if stuck & bit != 0 {
-                    let sent = win_release(vk);
-                    klog(format!("{} FALLBACK: Win {vk:02X} stuck (seen {} sys {sys}), release sent={sent}", k.time, WIN_DOWN.load(Relaxed)));
+                    win_release(vk);
                 }
             }
         }

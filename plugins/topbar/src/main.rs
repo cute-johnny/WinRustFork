@@ -2321,12 +2321,8 @@ unsafe fn drag_hover(hwnd: HWND) {
 }
 
 /// SetForegroundWindow that also works when the request comes from a keyboard hook (we have not "received input" then).
-#[track_caller]
 unsafe fn force_fg(hw: HWND) {
-    let at = std::panic::Location::caller();
-    klog(format!("{} force_fg from {}:{} -> {} (fg before: {}, sys {})", GetTickCount64(), at.file(), at.line(), describe(hw), describe(GetForegroundWindow()), win_async()));
     winrust_common::fg::force(hw);
-    klog(format!("{} force_fg done, fg now: {}", GetTickCount64(), describe(GetForegroundWindow())));
 }
 
 thread_local! {
@@ -3776,10 +3772,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
         WIN_V => {
-            klog(format!("{} WIN_V: opening, fg={:?} sys {}", GetTickCount64(), GetForegroundWindow(), win_async()));
             let (x, w) = bar_x_w();
             hist::show(hwnd, x + w / 2);
-            klog(format!("{} WIN_V: shown, fg={:?} sys {}", GetTickCount64(), GetForegroundWindow(), win_async()));
         }
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
