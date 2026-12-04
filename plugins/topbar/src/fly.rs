@@ -1049,6 +1049,13 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     toggle(Kind::Menu);
 }
 
+/// Highlights item `i` of the menu just opened, so Enter picks it right away (the arrows move on from there).
+pub fn menu_select(i: usize) {
+    if MITEMS.with_borrow(|m| m.get(i).is_some_and(|it| !it.head)) {
+        OVER.set(Some(Act::Menu(i as u8)));
+    }
+}
+
 /// Letters that pick an item of the menu just opened, by its index ("" = none, two letters = typed one after the other).
 pub fn menu_keys(keys: &'static [&'static str]) {
     MKEYS.set((String::new(), keys));
@@ -2290,6 +2297,21 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             InvalidateRect(hw, null(), 0);
         }
+        WM_KEYDOWN if k == Kind::Menu && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
+            // arrows move the highlight (the same one the mouse moves) over the clickable rows; Enter picks it
+            let rows: Vec<Act> = rects(k).into_iter().map(|(_, a)| a).collect();
+            if !rows.is_empty() {
+                let at = OVER.get().and_then(|o| rows.iter().position(|a| *a == o));
+                let i = match (at, wp == VK_DOWN as usize) {
+                    (None, true) => 0,
+                    (None, false) => rows.len() - 1,
+                    (Some(i), true) => (i + 1) % rows.len(),
+                    (Some(i), false) => (i + rows.len() - 1) % rows.len(),
+                };
+                OVER.set(Some(rows[i]));
+                InvalidateRect(hw, null(), 0);
+            }
+        }
         WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
             let n = filtered().len();
@@ -2327,6 +2349,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     } else if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
                         p.push(ch);
                     }
+                }
+            } else if k == Kind::Menu && c == 13 {
+                if let Some(Act::Menu(i)) = OVER.get() {
+                    close();
+                    if let Some(pick) = MPICK.take() {
+                        pick(i as usize);
+                    }
+                    return 0;
                 }
             } else if k == Kind::Menu {
                 let ch: String = char::from_u32(c).into_iter().flat_map(char::to_lowercase).collect();
