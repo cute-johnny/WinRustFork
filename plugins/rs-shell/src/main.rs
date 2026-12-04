@@ -184,6 +184,30 @@ fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.txt")) { let _ = writeln!(f, "[{t}] {msg}"); }
 }
 
+/// Starts the Run keys and Startup folders ourselves, the way Explorer would at logon.
+fn run_autostart() {
+    let list = autostart();
+    log(&format!("autostart: {} entries", list.len()));
+    for c in list {
+        let r = quiet("cmd").raw_arg(format!("/c start \"\" {c}")).creation_flags(NO_WINDOW).spawn();
+        log(&format!("start {c} -> {:?}", r.map(|_| ())));
+    }
+}
+
+/// True the first time in this logon session (a volatile key: it goes at logoff), false every time after.
+fn first_overlay_this_session() -> bool {
+    use windows_sys::Win32::System::{Registry::*, RemoteDesktop::ProcessIdToSessionId};
+    let mut sid = 0u32;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
+    let key = wide(&format!(r"Software\rs-shell\OverlaySession{sid}"));
+    let (mut h, mut disp): (HKEY, u32) = (ptr::null_mut(), 0);
+    if unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, ptr::null(), REG_OPTION_VOLATILE, KEY_WRITE, ptr::null(), &mut h, &mut disp) } != 0 {
+        return false;
+    }
+    unsafe { RegCloseKey(h) };
+    disp == REG_CREATED_NEW_KEY
+}
+
 fn run_shell() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     log("start");
@@ -195,12 +219,7 @@ fn run_shell() {
     unsafe { SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as _, 0) };
     // the desktop is blank without explorer: repaint the user's wallpaper (again below, once the session has settled)
     thread::spawn(set_wallpaper); // the first conversion takes a second or two; do not hold up autostart
-    let list = autostart();
-    log(&format!("autostart: {} entries", list.len()));
-    for c in list {
-        let r = quiet("cmd").raw_arg(format!("/c start \"\" {c}")).creation_flags(NO_WINDOW).spawn();
-        log(&format!("start {c} -> {:?}", r.map(|_| ())));
-    }
+    run_autostart();
     thread::sleep(Duration::from_secs(4)); // topbar may already have been started by its own Run entry
     set_wallpaper();
     // no bar yet (its logon task is gone in user mode): start it and its hotkey helper from our folder, with our normal rights
@@ -382,6 +401,9 @@ fn overlay_watch(replace: bool, desktop: PathBuf, up: impl Fn() -> bool) {
     // what the shell Explorer has started so far, and when it last started something (Startup folder shortcuts and Store
     // apps' startup tasks are its children too, even though we cannot name them in advance)
     let (mut kids, mut last) = (vec![], began);
+    // the logon run (Explorer is the shell): on newer builds (26300) Explorer may set its markers and still start nothing.
+    // Not on a restart of the overlay later in the session (an update): the apps already ran then.
+    let logon = replace && !winrust_common::proc::shell_explorers().is_empty() && first_overlay_this_session();
     loop {
         thread::sleep(Duration::from_secs(3));
         if replace && !killed {
@@ -393,6 +415,11 @@ fn overlay_watch(replace: bool, desktop: PathBuf, up: impl Fn() -> bool) {
                 log(&format!("autostart done (markers: {}, after {} s, last start {} s ago, not running: {:?})", startup_run(), began.elapsed().as_secs(), last.elapsed().as_secs(), missing));
                 kill_shell_explorer();
                 killed = true;
+                // `last` moves on the first program Explorer starts: still `began` = it started none of the autostart
+                if logon && last == began {
+                    log("explorer started no autostart program: starting it ourselves");
+                    run_autostart();
+                }
             }
         }
         // once Explorer's shell window is really gone (TerminateProcess is asynchronous), also when an earlier rs-shell ended it
