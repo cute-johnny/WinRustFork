@@ -2,7 +2,7 @@
 name: build
 on:
   push:
-    branches: [main]
+    branches: [main, 'cez/**']
   pull_request:
 
 jobs:
