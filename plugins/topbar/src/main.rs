@@ -2321,8 +2321,12 @@ unsafe fn drag_hover(hwnd: HWND) {
 }
 
 /// SetForegroundWindow that also works when the request comes from a keyboard hook (we have not "received input" then).
+#[track_caller]
 unsafe fn force_fg(hw: HWND) {
+    let at = std::panic::Location::caller();
+    klog(format!("{} force_fg from {}:{} -> {} (fg before: {}, sys {})", GetTickCount64(), at.file(), at.line(), describe(hw), describe(GetForegroundWindow()), win_async()));
     winrust_common::fg::force(hw);
+    klog(format!("{} force_fg done, fg now: {}", GetTickCount64(), describe(GetForegroundWindow())));
 }
 
 thread_local! {

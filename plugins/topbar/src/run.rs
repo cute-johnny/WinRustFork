@@ -85,6 +85,34 @@ pub(crate) fn klog(line: String) {
     let _ = tx.send(line);
 }
 
+static LAST_WIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // GetTickCount64 of the last Win key event
+
+/// A window for the log: handle, class and the exe of its process (cached per process id).
+pub(crate) unsafe fn describe(h: HWND) -> String {
+    use std::collections::HashMap;
+    static EXES: std::sync::Mutex<Option<HashMap<u32, String>>> = std::sync::Mutex::new(None);
+    if h.is_null() {
+        return "none".into();
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(h, cls.as_mut_ptr(), 64).max(0) as usize;
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, &mut pid);
+    let exe = EXES.lock().unwrap().get_or_insert_with(HashMap::new).entry(pid).or_insert_with(|| {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return format!("pid {pid}");
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len) != 0;
+        windows_sys::Win32::Foundation::CloseHandle(p);
+        if ok { String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().unwrap_or("").to_string() } else { format!("pid {pid}") }
+    }).clone();
+    format!("{h:?} {} {exe}", String::from_utf16_lossy(&cls[..n]))
+}
+
 /// Windows' own view of both Win keys right now: "L", "R", "LR" or "-".
 pub(crate) unsafe fn win_async() -> &'static str {
     match (GetAsyncKeyState(VK_LWIN as i32) < 0, GetAsyncKeyState(VK_RWIN as i32) < 0) {
@@ -105,13 +133,19 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
     let t0 = GetTickCount64();
     let r = kb_hook_inner(n, w, l);
     let is_win = matches!(k.vkCode as u16, VK_LWIN | VK_RWIN);
-    if is_win || k.vkCode == 0xE8 || seen0 != 0 || sys0 != "-" {
+    if is_win {
+        LAST_WIN.store(t0, Relaxed);
+    }
+    // every event for 20 s after any Win key use (key codes only): who injects what, and where the keys go
+    let recent = t0.saturating_sub(LAST_WIN.load(Relaxed)) < 20_000;
+    if is_win || k.vkCode == 0xE8 || seen0 != 0 || sys0 != "-" || recent {
         let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
+        let fg = GetForegroundWindow();
         klog(format!(
-            "{} vk={:02X} {} inj={} | seen {}->{} alone {}->{} sys {}->{} | {} ({} ms)",
-            k.time, k.vkCode, if down { "down" } else { "up  " }, k.flags & LLKHF_INJECTED != 0,
+            "{} vk={:02X} {} inj={} extra={:X} | seen {}->{} alone {}->{} sys {}->{} | {} ({} ms) | fg {}",
+            k.time, k.vkCode, if down { "down" } else { "up  " }, k.flags & LLKHF_INJECTED != 0, k.dwExtraInfo,
             seen0, WIN_DOWN.load(Relaxed), alone0 as u8, WIN_ALONE.load(Relaxed) as u8, sys0, win_async(),
-            if r == 1 { "SWALLOWED" } else { "passed" }, GetTickCount64().saturating_sub(t0),
+            if r == 1 { "SWALLOWED" } else { "passed" }, GetTickCount64().saturating_sub(t0), describe(fg),
         ));
     }
     r
