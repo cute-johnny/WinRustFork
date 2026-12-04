@@ -80,11 +80,29 @@ pub(crate) unsafe fn sync() {
     for (w, m) in bars() {
         apply_opacity(w);
         let b = bar_rect(m, height(), at_top());
-        SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
+        SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE | SWP_NOZORDER);
         set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())));
         InvalidateRect(w, null(), 0);
     }
     update(BAR.load(Relaxed) as HWND);
+}
+
+/// True if any secondary monitor's work area drifted away from what its bar reserved.
+pub(crate) unsafe fn work_area_drifted() -> bool {
+    let strip = if i18n::style::autohide() { 0 } else { height() };
+    let top = at_top();
+    for (_, m) in bars() {
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromRect(&rect(m), MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+            let want = work(m, strip, top);
+            let cur = mi.rcWork;
+            if [cur.left, cur.top, cur.right, cur.bottom] != want {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.

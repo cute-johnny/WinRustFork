@@ -965,11 +965,16 @@ unsafe fn set_work_area(mut want: RECT) {
 
 /// Explorer and display changes can reset the work area after the bar has already claimed its edge.
 unsafe fn work_area_drifted() -> bool {
+    if FULLSCREEN.load(Relaxed) { return false; }
     let want = BAR_WORK.get();
-    if want.0 < 0 { return false; }
-    let mut current: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut current as *mut _ as *mut _, 0) != 0
-        && (current.left, current.top, current.right, current.bottom) != want
+    let primary = if want.0 < 0 {
+        false
+    } else {
+        let mut current: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut current as *mut _ as *mut _, 0) != 0
+            && (current.left, current.top, current.right, current.bottom) != want
+    };
+    primary || second::work_area_drifted()
 }
 
 /// Explorer can insist on its own work area and answer every correction with another change: maximized windows then
@@ -985,19 +990,28 @@ unsafe fn may_fix_drift() -> bool {
     ok
 }
 
-/// A window that was already maximized keeps its old height when the work area shrinks: trim it (size only, no restore).
+/// Target outer rectangle for a maximized window in `want`, preserving its own invisible DWM frame overhang
+/// (`win` vs visible `vis`) so framed windows stay flush with the edges and borderless/custom-chrome windows do not slide under the bar.
+fn maximized_rect(want: RECT, win: RECT, vis: RECT) -> RECT {
+    let fl = (vis.left - win.left).clamp(0, 24);
+    let ft = (vis.top - win.top).clamp(0, 24);
+    let fr = (win.right - vis.right).clamp(0, 24);
+    let fb = (win.bottom - vis.bottom).clamp(0, 24);
+    RECT { left: want.left - fl, top: want.top - ft, right: want.right + fr, bottom: want.bottom + fb }
+}
+
+/// A window that was already maximized keeps its old size when the work area changes: fit it to `want` (size only, no restore).
 unsafe extern "system" fn fit_maximized(h: HWND, lp: isize) -> i32 {
     let want = &*(lp as *const RECT);
     // the work area belongs to one monitor: a window maximized on another one would be cut to a sliver
-    if IsWindowVisible(h) == 0 || IsZoomed(h) == 0 || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != MonitorFromRect(want, MONITOR_DEFAULTTONEAREST) {
+    if IsWindowVisible(h) == 0 || IsZoomed(h) == 0 || IsHungAppWindow(h) != 0 || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != MonitorFromRect(want, MONITOR_DEFAULTTONEAREST) {
         return 1;
     }
     let mut r: RECT = zeroed();
     GetWindowRect(h, &mut r);
-    let f =GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER); // a maximized window overhangs by its border
-    let n = RECT { left: r.left.max(want.left - f), top: r.top.max(want.top - f), right: r.right.min(want.right + f), bottom: r.bottom.min(want.bottom + f) };
+    let n = maximized_rect(*want, r, frame(h));
     if (n.left, n.top, n.right, n.bottom) != (r.left, r.top, r.right, r.bottom) && n.right > n.left && n.bottom > n.top {
-        SetWindowPos(h, null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(h, null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
     fit_normal(h);
     1
@@ -1024,12 +1038,18 @@ fn workspace(work: RECT, monitor: RECT) -> RECT {
     RECT { left: work.left - dx, top: work.top - dy, right: work.right - dx, bottom: work.bottom - dy }
 }
 
+/// True when a restore rectangle is genuinely larger than the work area (e.g., captured from a full-monitor maximize),
+/// not merely shifted by a few pixels of invisible DWM drop-shadow border at an edge.
+fn oversized_restore_rect(n: RECT, work: RECT) -> bool {
+    n.right - n.left > work.right - work.left || n.bottom - n.top > work.bottom - work.top
+}
+
 /// A window maximized while the work area was the whole monitor keeps that size as its restore rectangle, so
-/// restoring it later leaves it past the screen edge and under the bar (#268). Clamp a maximized window's normal
-/// placement into its monitor's work area; the next restore then lands inside it. Only maximized windows: a
-/// borderless fullscreen game or a window spanning monitors is not zoomed and is left alone.
+/// restoring it later leaves it past the screen edge and under the bar (#268). Clamp an oversized restore
+/// placement into its monitor's work area while keeping `SW_SHOWMAXIMIZED` (passing `SW_SHOWNA` un-maximizes it),
+/// and only for the foreground window so `SW_SHOWMAXIMIZED` never steals focus.
 unsafe fn fit_normal(w: HWND) {
-    if IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsZoomed(w) == 0 || IsHungAppWindow(w) != 0 {
+    if IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsZoomed(w) == 0 || IsHungAppWindow(w) != 0 || w != GetForegroundWindow() {
         return;
     }
     let mut mi: MONITORINFO = zeroed();
@@ -1039,11 +1059,12 @@ unsafe fn fit_normal(w: HWND) {
     }
     let mut wp: WINDOWPLACEMENT = zeroed();
     wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-    if GetWindowPlacement(w, &mut wp) == 0 {
+    if GetWindowPlacement(w, &mut wp) == 0 || wp.showCmd != 3 {
         return;
     }
-    if clamp_rect(&mut wp.rcNormalPosition, workspace(mi.rcWork, mi.rcMonitor)) {
-        wp.showCmd = 8; // SW_SHOWNA: SW_SHOWMAXIMIZED would steal the focus
+    let ws = workspace(mi.rcWork, mi.rcMonitor);
+    if oversized_restore_rect(wp.rcNormalPosition, ws) && clamp_rect(&mut wp.rcNormalPosition, ws) {
+        wp.showCmd = 3; // SW_SHOWMAXIMIZED: SW_SHOWNA would un-maximize the window
         wp.flags |= 4; // WPF_ASYNCWINDOWPLACEMENT: a busy app must not stall the bar
         let _ = SetWindowPlacement(w, &wp);
     }
@@ -2311,9 +2332,13 @@ thread_local! {
 
 /// Records that `w` is being minimized from a maximized state, so `bring` returns it maximized.
 unsafe fn note_minimize(w: HWND) {
+    const RESTORE_TO_MAX: u32 = 0x0002;
+    let mut wp: WINDOWPLACEMENT = zeroed();
+    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+    let max = IsZoomed(w) != 0 || (GetWindowPlacement(w, &mut wp) != 0 && wp.flags & RESTORE_TO_MAX != 0);
     WAS_MAX.with_borrow_mut(|v| {
         v.retain(|&x| x != w && IsWindow(x) != 0);
-        if IsZoomed(w) != 0 {
+        if max {
             v.push(w);
         }
     });
@@ -2342,6 +2367,9 @@ pub(crate) unsafe fn bring(w: HWND) {
         wp.showCmd = 3; // SW_SHOWMAXIMIZED
         if SetWindowPlacement(w, &wp) == 0 {
             SwitchToThisWindow(w, 1);
+            if IsZoomed(w) == 0 {
+                ShowWindow(w, SW_MAXIMIZE);
+            }
         }
     } else if was_iconic {
         SwitchToThisWindow(w, 1);
@@ -2460,6 +2488,10 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
         0x0003 => {
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
+        }
+        0x0016 => {
+            note_minimize(w); // EVENT_SYSTEM_MINIMIZESTART: remember maximized state even when minimized via '-' or Win+D
+            top() || known()
         }
         0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
         0x800C => !known() && top(), // title set: a window with no title had no button yet
@@ -4285,8 +4317,40 @@ mod restore_rect_tests {
         let m = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let work = workspace(RECT { top: 40, ..m }, m);
         let mut n = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
+        assert!(oversized_restore_rect(n, work));
         assert!(clamp_rect(&mut n, work));
         assert_eq!((n.left, n.top, n.right, n.bottom), (0, 0, 1920, 1040));
+        assert!(!oversized_restore_rect(n, work));
         assert!(!clamp_rect(&mut n, work));
+        // normal window sitting at the left edge with a -7px invisible DWM shadow is NOT oversized
+        let normal = RECT { left: -7, top: 20, right: 1193, bottom: 820 };
+        assert!(!oversized_restore_rect(normal, work));
+    }
+
+    #[test]
+    fn maximized_rect_preserves_each_windows_frame_overhang() {
+        let want = RECT { left: 0, top: 40, right: 1920, bottom: 1080 };
+        // standard Win32 framed window with 8px invisible DWM border on each side
+        let framed = maximized_rect(
+            want,
+            RECT { left: -8, top: -8, right: 1928, bottom: 1088 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        );
+        assert_eq!((framed.left, framed.top, framed.right, framed.bottom), (-8, 32, 1928, 1088));
+        // borderless / custom-chrome window with 0px overhang stays flush with the bar
+        let borderless = maximized_rect(
+            want,
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        );
+        assert_eq!((borderless.left, borderless.top, borderless.right, borderless.bottom), (0, 40, 1920, 1080));
+        // expanding work area (bar hidden) expands maximized window back to full monitor
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let expanded = maximized_rect(
+            full,
+            RECT { left: -8, top: 32, right: 1928, bottom: 1088 },
+            RECT { left: 0, top: 40, right: 1920, bottom: 1080 },
+        );
+        assert_eq!((expanded.left, expanded.top, expanded.right, expanded.bottom), (-8, -8, 1928, 1088));
     }
 }
