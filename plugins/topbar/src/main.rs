@@ -3772,8 +3772,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
         WIN_V => {
+            klog(format!("{} WIN_V: opening, fg={:?} sys {}", GetTickCount64(), GetForegroundWindow(), win_async()));
             let (x, w) = bar_x_w();
             hist::show(hwnd, x + w / 2);
+            klog(format!("{} WIN_V: shown, fg={:?} sys {}", GetTickCount64(), GetForegroundWindow(), win_async()));
         }
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
