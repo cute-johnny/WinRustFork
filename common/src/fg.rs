@@ -5,7 +5,7 @@ use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
-        Input::KeyboardAndMouse::{INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, SendInput, SetFocus, VK_MENU},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, SendInput, SetFocus, VK_LWIN, VK_MENU, VK_RWIN},
         WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow},
     },
 };
@@ -17,10 +17,13 @@ pub fn force(h: HWND) {
             SetFocus(h);
             return;
         }
-        // 1) share the input queue of the foreground thread for a moment
+        // 1) share the input queue of the foreground thread for a moment. Not while a Win key is held (Win+V, Win+X open
+        // popups from the keyboard hook mid-chord): attaching also merges the key state, and the Win release then lands
+        // on our side only, so the old window keeps seeing Win down. The Alt route below leaves Win alone.
         let me = GetCurrentThreadId();
         let ft = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
-        let attach = ft != 0 && ft != me && AttachThreadInput(me, ft, 1) != 0;
+        let win_held = GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0;
+        let attach = !win_held && ft != 0 && ft != me && AttachThreadInput(me, ft, 1) != 0;
         SetForegroundWindow(h);
         if attach {
             AttachThreadInput(me, ft, 0);
