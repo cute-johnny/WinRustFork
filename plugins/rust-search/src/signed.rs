@@ -1,13 +1,14 @@
 //! "Checked by a moderator": `mods/verified.txt` lists the SHA-256 of every reviewed mod file, `mods/verified.sig` is the
-//! owner's ed25519 signature of its exact bytes (scripts\sign-mods.ps1, the same key as the update manifests; the first
-//! line keeps the two kinds of file apart). Only the public key is built in, so nobody else can mark a mod as checked.
+//! store owner's ed25519 signature of its exact bytes (scripts\sign-mods.ps1; `mods-key.pub` is upstream Lemxy's key,
+//! since the store is upstream's, while update manifests use this fork's `update-key.pub`). Only the public key is
+//! built in, so nobody else can mark a mod as checked.
 //!
 //!   winrust-mods 1
 //!   <sha256 hex> <file name>
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-pub const KEY: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../update-key.pub"));
+pub const KEY: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../mods-key.pub"));
 
 pub fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()

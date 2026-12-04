@@ -133,13 +133,21 @@ pub(crate) const ID_CANCEL: usize = 3;
 pub(crate) const ID_SWITCH: usize = 4;
 pub(crate) const ID_LANG: usize = 6;
 pub(crate) const ID_SHELL: usize = 7; // settings panel: replace Explorer with rust-explorer
+pub(crate) const ID_WIFI: usize = 14; // settings panel: location for the Wi-Fi network list (#279)
+thread_local! {
+    // the Wi-Fi switch's state: read with reg.exe, so once per panel opening and after each flip, not on every paint
+    static WIFI_LOC: Cell<Option<bool>> = const { Cell::new(None) };
+}
+fn wifi_loc() -> bool {
+    WIFI_LOC.get().unwrap_or_else(|| { init_soft(); let v = wifi_location_on(); WIFI_LOC.set(Some(v)); v })
+}
 pub(crate) const ID_ALL: usize = 8; // "select all / none" on the custom page
 pub(crate) const ID_UPDATE: usize = 9; // "update available" link at the bottom of the step list
 const ID_BACK: usize = 10;
 const ID_EXPRESS: usize = 11; // the two choice cards of the first page
 const ID_CUSTOM: usize = 12;
 const ID_TRY: usize = 13; // "try without installing" on the first page, nothing installed yet
-pub(crate) const ID_IMPORT_PINS: usize = 14; // import Windows Quick Access pins for rust-explorer
+pub(crate) const ID_IMPORT_PINS: usize = 15; // import Windows Quick Access pins for rust-explorer
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
 pub(crate) const ID_GEAR_BASE: usize = 200; // + plugin index: settings gear button on that row
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
@@ -267,6 +275,12 @@ pub(crate) fn switch_box(w: f32) -> Box4 {
 pub(crate) fn shell_switch_box(w: f32) -> Box4 {
     let b = switch_box(w);
     [b[0], b[1] + 64.0, b[2], b[3] + 64.0]
+}
+
+/// Third switch row: location for the Wi-Fi network list.
+pub(crate) fn wifi_switch_box(w: f32) -> Box4 {
+    let b = switch_box(w);
+    [b[0], b[1] + 128.0, b[2], b[3] + 128.0]
 }
 
 /// Index of rust-explorer in PLUGINS.
@@ -737,12 +751,15 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             );
             switch(&ui, sw, IMPORT_PINS.load(Relaxed), false);
         } else {
-            let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 128.0];
+            let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 192.0];
             ui.round(group, 3.0, inner, inner);
-            ui.shape([group[0] + 16.0, group[1] + 64.0, group[2], group[1] + 64.0 + hair], 0.0, argb(rgb(72, 72, 74), 255));
+            for k in [1.0, 2.0] {
+                ui.shape([group[0] + 16.0, group[1] + 64.0 * k, group[2], group[1] + 64.0 * k + hair], 0.0, argb(rgb(72, 72, 74), 255));
+            }
             let rows = [
                 (t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el icono de OneDrive"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando"), od_hidden(), switch_box(w)),
                 (t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Substituir o Explorer", zh: "替换资源管理器", es: "Reemplazar Explorer"), t!("Оболочкой становится rust-explorer", "rust-explorer becomes the shell", ja: "rust-explorer がシェルになります", pt: "O rust-explorer passa a ser o shell", zh: "rust-explorer 将成为外壳", es: "rust-explorer pasa a ser el shell"), explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed)), shell_switch_box(w)),
+                (t!("Список сетей Wi‑Fi", "Wi‑Fi network list", ja: "Wi‑Fi ネットワークの一覧", pt: "Lista de redes Wi‑Fi", zh: "Wi‑Fi 网络列表", es: "Lista de redes Wi‑Fi"), t!("Геолокация для классических приложений и её служба остаются включены", "Keeps location on for desktop apps and its service", ja: "デスクトップ アプリの位置情報とそのサービスをオンのままにします", pt: "Mantém a localização para apps da área de trabalho e o serviço", zh: "为桌面应用保留定位及其服务", es: "Mantiene la ubicación para apps de escritorio y su servicio"), wifi_loc(), wifi_switch_box(w)),
             ];
             for (k, (name, note, on, sw)) in rows.into_iter().enumerate() {
                 let t = group[1] + k as f32 * 64.0;
@@ -793,7 +810,7 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
         if PLUGINS[si].name == RUST_EXPLORER {
             return if inside(switch_box(w)) { Some(ID_IMPORT_PINS) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
         }
-        return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(shell_switch_box(w)) { Some(ID_SHELL) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
+        return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(shell_switch_box(w)) { Some(ID_SHELL) } else if inside(wifi_switch_box(w)) { Some(ID_WIFI) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
     }
     if let Some(import_pins_opt) = DIALOG.with_borrow(|d| d.as_ref().map(|d| d.import_pins_option)) {
         let (_, cancel, ok) = dialog_boxes(w);
@@ -965,6 +982,13 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             if let Err(e) = set_od_hidden(!od_hidden()) {
                 *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", es: "Error: {e}"), false);
             }
+        } else if id == ID_WIFI {
+            let on = !wifi_loc();
+            init_soft(); // HKCU = the signed-in user's, also when UAC was answered by another administrator
+            if let Err(e) = set_wifi_location(on) {
+                *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}"), false);
+            }
+            WIFI_LOC.set(None); // read back what Windows now says
         } else if id == ID_SHELL {
             if let Some(e) = explorer_idx() {
                 let on = !SELECTED[e].fetch_xor(true, Relaxed);

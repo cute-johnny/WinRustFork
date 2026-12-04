@@ -161,26 +161,64 @@ thread_local! {
     pub(crate) static PVWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static PV: RefCell<(Vec<HWND>, Vec<RECT>, Vec<isize>, Option<usize>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), None)) };
     static PV_BTN: Cell<i32> = const { Cell::new(NONE) };
-    static PV_AWAY: Cell<u64> = const { Cell::new(0) };
+    static PV_BAR: Cell<HWND> = const { Cell::new(null_mut()) }; // the bar on another monitor it belongs to; null = the main bar
 }
 
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
 pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
+    show_preview_on(null_mut(), btn, cx)
+}
+
+/// The same for a bar on another monitor (`bar`, null = the main bar); `cx` is the button's centre in screen coordinates.
+pub(crate) unsafe fn show_preview_on(bar: HWND, btn: i32, cx: i32) -> bool {
     let wins: Vec<HWND> = BTNS.with_borrow(|b| b.get(btn as usize).map(|b| b.wins.clone()).unwrap_or_default()).into_iter().filter(|&w| IsWindow(w) != 0).collect();
     let pv = PVWND.get();
     if wins.is_empty() || pv.is_null() || btn <= 0 {
         return false;
     }
     PV_BTN.set(btn);
-    PV_AWAY.set(0);
+    PV_BAR.set(bar);
     layout(pv, wins, cx);
-    SetTimer(pv, 1, 150, None); // hides it once the pointer has left both the button and the previews
+    SetTimer(pv, 1, 30, None); // hides it as soon as the pointer has left the button, the previews and the gap between
     true
+}
+
+/// The pointer is on the previews or in the gap between them and the bar: across the previews' width (height on a side bar).
+unsafe fn over_preview(pv: HWND, pt: POINT) -> bool {
+    let (mut wr, mut br): (RECT, RECT) = (zeroed(), zeroed());
+    GetWindowRect(pv, &mut wr);
+    let bar = if PV_BAR.get().is_null() { BAR.load(Relaxed) as HWND } else { PV_BAR.get() };
+    GetWindowRect(bar, &mut br);
+    let r = if vert() && PV_BAR.get().is_null() {
+        RECT { left: wr.left.min(br.left), top: wr.top, right: wr.right.max(br.right), bottom: wr.bottom }
+    } else {
+        RECT { left: wr.left, top: wr.top.min(br.top), right: wr.right, bottom: wr.bottom.max(br.bottom) }
+    };
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+/// Previews are up and the pointer is on them or on its way there (see `over_preview`).
+pub(crate) unsafe fn pointer_toward_preview() -> bool {
+    let pv = PVWND.get();
+    if pv.is_null() || IsWindowVisible(pv) == 0 {
+        return false;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    over_preview(pv, pt)
 }
 
 unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let pad = sc(GAP);
-    let (scw, sch) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let other = PV_BAR.get();
+    // a bar on another monitor: the previews fit that monitor and sit above it (below, when the bar is at its top)
+    let mon = (!other.is_null()).then(|| {
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(other, MONITOR_DEFAULTTONEAREST), &mut mi);
+        mi.rcMonitor
+    });
+    let (scw, sch) = mon.map_or((GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)), |m| (m.right - m.left, m.bottom - m.top));
     let (mut rects, tw, th) = grid(wins.len(), scw - sc(16) - 2 * pad, sch / 2, sc(CARD_W), sc(CARD_H), sc(GAP));
     rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
     let (w, h) = (tw + 2 * pad, th + 2 * pad);
@@ -188,7 +226,13 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let mut ids = old.2;
     unregister(pv, &mut ids);
     SetWindowRgn(pv, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
-    if vert() {
+    if let Some(m) = mon {
+        let mut br: RECT = zeroed();
+        GetWindowRect(other, &mut br);
+        let x = (cx - w / 2).min(m.right - w - sc(4)).max(m.left + sc(4));
+        let y = if br.top <= m.top { br.bottom + sc(6) } else { br.top - h - sc(6) };
+        SetWindowPos(pv, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else if vert() {
         let y = (cx - h / 2).min(sch - h - sc(4)).max(sc(4));
         SetWindowPos(pv, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
@@ -245,15 +289,10 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
         WM_TIMER if wp == 1 => {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
-            let mut wr: RECT = zeroed();
-            GetWindowRect(hwnd, &mut wr);
-            let inside = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
-            if inside || HOT.get() == PV_BTN.get() {
-                PV_AWAY.set(0);
-            } else if PV_AWAY.get() == 0 {
-                PV_AWAY.set(now_ms());
-            } else if now_ms().saturating_sub(PV_AWAY.get()) > 300 {
-                hide_preview(); // a short grace period: the pointer crosses the gap between the button and the previews
+            let on_btn = if PV_BAR.get().is_null() { HOT.get() } else { second::hot_on(PV_BAR.get()) } == PV_BTN.get();
+            // no grace period: gone as soon as the pointer is away; the gap to the bar counts as the previews' own
+            if !on_btn && !over_preview(hwnd, pt) {
+                hide_preview();
             }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

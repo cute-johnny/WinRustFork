@@ -26,6 +26,7 @@ enum Act {
     WifiMore,
     Net(usize),
     NetOff, // the connected network's Disconnect button (shown on hover)
+    AllowLoc, // "Allow the network list": location for desktop apps (#279)
     Ctx(u8), // an item of the Wi-Fi panel's right-click menu
     Settings(&'static str),
     Menu(u8),
@@ -519,6 +520,30 @@ unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(HANDLE, &win
 /// Windows 11 24H2 hides the networks around while location access is off for desktop apps (#279).
 static NO_ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    static ASKED: Cell<bool> = const { Cell::new(false) }; // "Show all networks" was clicked: its note goes once the list is back
+}
+
+/// The saved Wi-Fi profiles of adapter `g`, as rows that connect by profile (signal unknown: Windows hides the scan, #279).
+/// The profile list is the PC's own configuration, not the networks around, so it needs no location access.
+unsafe fn saved_profiles(h: HANDLE, g: &windows_sys::core::GUID) -> Vec<Net> {
+    let mut list: *mut WLAN_PROFILE_INFO_LIST = null_mut();
+    if WlanGetProfileList(h, g, null(), &mut list) != 0 || list.is_null() {
+        return vec![];
+    }
+    let l = &*list;
+    let v = (0..l.dwNumberOfItems as usize)
+        .map(|i| {
+            let p = &*l.ProfileInfo.as_ptr().add(i);
+            String::from_utf16_lossy(&p.strProfileName[..p.strProfileName.iter().position(|&c| c == 0).unwrap_or(0)])
+        })
+        .filter(|name| !name.is_empty())
+        .map(|name| Net { ssid: name.clone(), q: 0, secure: true, profile: Some(name), connected: false, auth: 7, g: *g })
+        .collect();
+    WlanFreeMemory(list as *const _);
+    v
+}
+
 unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<Conn>) {
     {
         let mut out: Vec<Net> = Vec::new();
@@ -542,6 +567,8 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
                 }
             }
             WlanFreeMemory(list as *const _);
+        } else if err == ERROR_ACCESS_DENIED {
+            out = saved_profiles(h, g); // no networks around without location: the saved ones still connect by name
         }
         out.sort_by_key(|n| (!n.connected, -n.q));
         let (mut size, mut data) = (0u32, null_mut());
@@ -588,6 +615,10 @@ unsafe fn read_nets() {
     nets.truncate(7);
     NETS.set(nets);
     CONN.set(conn);
+    if ASKED.get() && !NO_ACCESS.load(Relaxed) {
+        ASKED.set(false);
+        NOTE.set(String::new()); // the networks around are back
+    }
     // the joining animation ends when the network shows up as connected, or gives up after 25 s
     let on = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
     if let Some((ssid, t0)) = CONNECTING.with_borrow(|c| c.clone()) {
@@ -908,6 +939,9 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 v.push((r(w - 12 - 108, t + 14, w - 24, b - 14), Act::NetOff));
             }
             v.push((r(w - 58, 18, w - 16, 42), Act::WifiSwitch));
+            if NO_ACCESS.load(Relaxed) && NOTE.with_borrow(|n| n.is_empty()) {
+                v.push((r(18, 33, w - 76, 51), Act::AllowLoc)); // the status line is the button
+            }
             v.push((r(12, h - 44, w - 12, h - 8), Act::Settings("ms-settings:network-wifi")));
             v.extend(ctx_rects()); // last: on top of the rows
             v
@@ -1013,6 +1047,13 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     MKEYS.set((String::new(), &[]));
     MENU_X.set(if vert() { cx } else { cx - sc(MW) / 2 }); // along a side bar it holds the anchor y
     toggle(Kind::Menu);
+}
+
+/// Highlights item `i` of the menu just opened, so Enter picks it right away (the arrows move on from there).
+pub fn menu_select(i: usize) {
+    if MITEMS.with_borrow(|m| m.get(i).is_some_and(|it| !it.head)) {
+        OVER.set(Some(Act::Menu(i as u8)));
+    }
 }
 
 /// Letters that pick an item of the menu just opened, by its index ("" = none, two letters = typed one after the other).
@@ -1419,6 +1460,32 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 close();
             }
         }
+        Act::AllowLoc => {
+            // WinRust's own `location on`: Location services, apps and desktop apps allowed, the Geolocation service on
+            // demand (rust-explorer's install turns it off). The bar runs elevated, so usually no prompt; else one UAC.
+            let exe = std::env::var_os("ProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"WinRust\WinRust.exe")).filter(|p| p.is_file());
+            let Some(exe) = exe else {
+                open(&wide("ms-settings:privacy-location")); // no installer copy: Windows' own page
+                close();
+                return;
+            };
+            NOTE.set(t!("Включаем список сетей…", "Turning on the network list…", ja: "ネットワークの一覧をオンにしています…", pt: "Ativando a lista de redes…", zh: "正在开启网络列表…").into());
+            ASKED.set(true);
+            std::thread::spawn(move || unsafe {
+                let (file, params) = (wide(&exe.to_string_lossy()), wide("location on --yes"));
+                let mut sei: SHELLEXECUTEINFOW = zeroed();
+                sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+                sei.fMask = 0x40 | 0x100; // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
+                sei.lpFile = file.as_ptr();
+                sei.lpParameters = params.as_ptr();
+                sei.nShow = SW_HIDE;
+                if ShellExecuteExW(&mut sei) != 0 && !sei.hProcess.is_null() {
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(sei.hProcess, 60_000);
+                    windows_sys::Win32::Foundation::CloseHandle(sei.hProcess);
+                }
+                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null())); // the panel's timer shows the result
+            });
+        }
         Act::NetOff => {
             for_each_wlan(|h, g| _ = WlanDisconnect(h, g, null()));
             NOTE.set(t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开", es: "Desconectado").into());
@@ -1719,7 +1786,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
             let sub = if !note.is_empty() {
                 Some((note, pal().dim))
             } else if NO_ACCESS.load(Relaxed) {
-                Some((t!("Список сетей: включите геолокацию в Windows", "Turn on Windows location to see networks", ja: "一覧には Windows の位置情報が必要です", pt: "Ative a localização para ver as redes", zh: "请开启 Windows 定位以查看网络").into(), pal().dim))
+                // Windows hides the networks around: the saved ones are listed instead; this line turns location on
+                Some((t!("Сохранённые сети · Показать все сети ›", "Saved networks · Show all networks ›", ja: "保存済みのネットワーク · すべて表示 ›", pt: "Redes salvas · Mostrar todas ›", zh: "已保存的网络 · 显示所有网络 ›").into(), pal().accent))
             } else {
                 match state {
                     Link::Wifi(_) => None,
@@ -2229,6 +2297,21 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             InvalidateRect(hw, null(), 0);
         }
+        WM_KEYDOWN if k == Kind::Menu && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
+            // arrows move the highlight (the same one the mouse moves) over the clickable rows; Enter picks it
+            let rows: Vec<Act> = rects(k).into_iter().map(|(_, a)| a).collect();
+            if !rows.is_empty() {
+                let at = OVER.get().and_then(|o| rows.iter().position(|a| *a == o));
+                let i = match (at, wp == VK_DOWN as usize) {
+                    (None, true) => 0,
+                    (None, false) => rows.len() - 1,
+                    (Some(i), true) => (i + 1) % rows.len(),
+                    (Some(i), false) => (i + rows.len() - 1) % rows.len(),
+                };
+                OVER.set(Some(rows[i]));
+                InvalidateRect(hw, null(), 0);
+            }
+        }
         WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
             let n = filtered().len();
@@ -2266,6 +2349,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     } else if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
                         p.push(ch);
                     }
+                }
+            } else if k == Kind::Menu && c == 13 {
+                if let Some(Act::Menu(i)) = OVER.get() {
+                    close();
+                    if let Some(pick) = MPICK.take() {
+                        pick(i as usize);
+                    }
+                    return 0;
                 }
             } else if k == Kind::Menu {
                 let ch: String = char::from_u32(c).into_iter().flat_map(char::to_lowercase).collect();

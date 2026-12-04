@@ -4,6 +4,29 @@ use super::*;
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
 
+static PRTSC_OTHERS: AtomicBool = AtomicBool::new(false); // the PrtSc being held belongs to another app (decided on its press)
+
+/// Another program (ShareX, Lightshot, Greenshot...) registered PrtSc with the modifiers held now: trying to register the
+/// same hotkey fails then. Ours is let go at once, so it never fires.
+unsafe fn prtsc_taken_by_other() -> bool {
+    let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+    let mods = (held(VK_MENU) as u32 * MOD_ALT) | (held(VK_CONTROL) as u32 * MOD_CONTROL) | (held(VK_SHIFT) as u32 * MOD_SHIFT) | ((held(VK_LWIN) || held(VK_RWIN)) as u32 * MOD_WIN);
+    const ID: i32 = 0xBF70;
+    if RegisterHotKey(null_mut(), ID, mods | MOD_NOREPEAT, VK_SNAPSHOT as u32) != 0 {
+        UnregisterHotKey(null_mut(), ID);
+        return false;
+    }
+    GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED
+}
+
+/// PrtSc is left to the program that registered it: decided when it goes down, the release follows the same way.
+unsafe fn prtsc_for_others(down: bool) -> bool {
+    if down {
+        PRTSC_OTHERS.store(prtsc_taken_by_other(), Relaxed);
+    }
+    PRTSC_OTHERS.load(Relaxed)
+}
+
 /// The Win keys Windows still holds down although their release already went by.
 fn stuck_win(seen: u8, system: u8) -> u8 {
     system & !seen
@@ -50,7 +73,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
-            if k.vkCode == VK_SNAPSHOT as u32 && k.flags & LLKHF_INJECTED != 0 {
+            if k.vkCode == VK_SNAPSHOT as u32 && k.flags & LLKHF_INJECTED != 0 && !prtsc_for_others(down0) {
                 if down0 {
                     PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 1, 0);
                 }
@@ -85,7 +108,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     return 1;
                 }
             }
-            let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32;
+            let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32 && !prtsc_for_others(down0);
             let win_shift_s = k.vkCode == b'S' as u32 && down0 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT);
             if snip_key || win_shift_s {
                 if down0 {

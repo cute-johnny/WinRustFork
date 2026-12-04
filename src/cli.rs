@@ -127,6 +127,12 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             Some(m) => trial(m),
             None => return { say(usage); 2 },
         },
+        // the bar's Wi-Fi panel runs `location on --yes` (one UAC prompt) when Windows hides the networks around (#279)
+        ["location", v @ ("on" | "off")] if yes => {
+            init_soft();
+            set_wifi_location(*v == "on").map(|_| if *v == "on" { t!("Список сетей Wi‑Fi: геолокация для классических приложений включена.", "Wi‑Fi network list: location for desktop apps is on.", ja: "Wi‑Fi ネットワークの一覧: デスクトップ アプリの位置情報をオンにしました。", pt: "Lista de redes Wi‑Fi: localização para apps da área de trabalho ativada.", zh: "Wi‑Fi 网络列表：已为桌面应用开启定位。") } else { t!("Геолокация для классических приложений выключена.", "Location for desktop apps is off.", ja: "デスクトップ アプリの位置情報をオフにしました。", pt: "Localização para apps da área de trabalho desativada.", zh: "已为桌面应用关闭定位。") }.to_string())
+        }
+        ["location", "on" | "off"] => return { say(t!("Меняет доступ к геолокации для классических приложений (нужен для списка сетей Wi‑Fi). Повторите с --yes.", "Changes location access for desktop apps (the Wi‑Fi network list needs it). Repeat with --yes.", ja: "デスクトップ アプリの位置情報へのアクセスを変更します (Wi‑Fi の一覧に必要)。--yes を付けてやり直してください。", pt: "Altera o acesso à localização para apps da área de trabalho (a lista de Wi‑Fi precisa dele). Repita com --yes.", zh: "更改桌面应用的定位访问（Wi‑Fi 网络列表需要它）。请加上 --yes 重新执行。")); 2 },
         ["rollback"] if yes => rollback(),
         ["rollback"] => return { say(t!("Удаляет все установленные плагины. Повторите с --yes.", "Removes every installed plugin. Repeat with --yes.", ja: "インストール済みのプラグインをすべて削除します。--yes を付けてやり直してください。", pt: "Remove todos os plugins instalados. Repita com --yes.", zh: "会移除所有已安装的插件。请加上 --yes 重新执行。", es: "Elimina todos los plugins instalados. Repita con --yes.")); 2 },
         _ => return { say(usage); 2 },

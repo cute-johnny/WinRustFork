@@ -86,7 +86,7 @@ fn bring_running_forward(hidden: bool) -> bool {
             return false; // окна не нашли (у первой копии другой язык): лучше второе окно, чем никакого
         }
         ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
-        SetForegroundWindow(h);
+        winrust_common::fg::force(h as _); // a plain SetForegroundWindow is refused here (started by the scheduler task)
         true
     }
 }
@@ -118,6 +118,8 @@ fn main() {
             let _ = std::fs::create_dir_all(store::dir());
             let _ = std::fs::write(&tray_flag, "");
         }
+        // this copy got the user's click: pass the right to come to the front on to the elevated copy the task starts
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         if sys::run_elevated_task() {
             return;
         }
@@ -338,5 +340,10 @@ fn main() {
             _ => {}
         }
     });
+    // started through the scheduler task (elevated) it did not get the user's click: Windows showed it behind the other
+    // windows with only its taskbar button blinking. Take the foreground explicitly.
+    if !hidden {
+        winrust_common::fg::force(hwnd as _);
+    }
     nwg::dispatch_thread_events();
 }

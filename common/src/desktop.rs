@@ -10,19 +10,62 @@ static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 /// Anything open on screen means "minimize": after a window was brought back by hand the old list must not turn the next
 /// press into a silent "restore".
+///
+/// All at once, like Explorer's own Win+D: the desktop takes the focus first, then every window is minimized with
+/// ShowWindowAsync and without activation. ShowWindow(SW_MINIMIZE) waited for each app in turn (the windows went down one
+/// by one, a hung one held up the rest) and every minimize activated the next window, which repainted just before it went
+/// too: the flicker with many browser windows open.
 pub fn toggle() {
     let mut hid = HIDDEN.lock().unwrap();
     unsafe {
         let mut v: Vec<isize> = vec![];
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
+        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // top of the z-order first
         if !v.is_empty() {
-            v.iter().for_each(|&h| { ShowWindow(h as HWND, SW_MINIMIZE); });
+            let desk = FindWindowW(w("Progman").as_ptr(), std::ptr::null());
+            if !desk.is_null() {
+                SetForegroundWindow(desk);
+            }
+            v.iter().for_each(|&h| { ShowWindowAsync(h as HWND, SW_SHOWMINNOACTIVE); });
             *hid = v;
         } else {
-            hid.iter().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindow(h as HWND, SW_RESTORE); } });
+            hid.retain(|&h| IsWindow(h as HWND) != 0);
+            // bottom first, none activated: then the order they come back in is the order they were in
+            hid.iter().rev().for_each(|&h| { ShowWindowAsync(h as HWND, SW_SHOWNOACTIVATE); });
+            restack(&hid);
+            if let Some(&top) = hid.first() {
+                SetForegroundWindow(top as HWND);
+            }
             hid.clear();
         }
     }
+}
+
+/// Puts the restored windows back in their old z-order (`v` top first). The async restores run in each app's own thread,
+/// so the order they finish in is not known: wait (briefly) until they are up, then stack them in one go.
+unsafe fn restack(v: &[isize]) {
+    unsafe {
+        for _ in 0..30 {
+            if v.iter().all(|&h| IsIconic(h as HWND) == 0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut d = BeginDeferWindowPos(v.len() as i32);
+        let mut after = HWND_TOP;
+        for &h in v {
+            if !d.is_null() {
+                d = DeferWindowPos(d, h as HWND, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+            after = h as HWND;
+        }
+        if !d.is_null() {
+            EndDeferWindowPos(d);
+        }
+    }
+}
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }
 
 unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {

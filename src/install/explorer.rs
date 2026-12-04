@@ -160,7 +160,9 @@ fn restore_service_setting(name: &str) -> Result<bool, String> {
 const NO_LONGER_TRIMMED: [&str; 2] = ["cbdhsvc", "PcaSvc"];
 
 fn apply_service_trim() {
-    for (name, start) in RX_SVCS.into_iter().filter(|(name, _)| !NO_LONGER_TRIMMED.contains(name)) {
+    // "Wi-Fi network list" on (topbar's settings): the Geolocation service stays, the list needs it (#279)
+    let keep_lfsvc = wifi_location_on();
+    for (name, start) in RX_SVCS.into_iter().filter(|(name, _)| !NO_LONGER_TRIMMED.contains(name) && !(keep_lfsvc && *name == "lfsvc")) {
         soft(name, apply_service_setting(name, start));
     }
     soft(SPLIT_VALUE, backup_and_set((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE),
